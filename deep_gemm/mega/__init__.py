@@ -83,6 +83,15 @@ class SymmBuffer:
          self.l1_acts, self.l1_acts_sf,
          self.l2_acts, self.l2_acts_sf) = slice_input_buffers(self.buffer)
 
+    def enable_entry_fault_tolerance(self, timeout_seconds: int):
+        if self.group.size() > 8 or timeout_seconds <= 0:
+            raise ValueError("SM90 entry FT supports 1-8 ranks and a positive timeout")
+        # Match the SM90 barrier's nominal two-GHz timeout clock.
+        self.buffer[112:120].view(torch.int64).fill_(timeout_seconds * 2_000_000_000)
+
+    def query_entry_fault(self) -> torch.Tensor:
+        return self.buffer[104:112].view(torch.int64)
+
     def destroy(self):
         self.handle = None
         self.buffer = None

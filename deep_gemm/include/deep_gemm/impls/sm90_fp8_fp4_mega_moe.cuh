@@ -182,6 +182,10 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         kNumSharedExperts
     );
     const auto workspace = buffer.workspace;
+    if (not comm::recoverable_entry_barrier<kNumRanks, kNumSMs>(
+            workspace, sym_buffer, sm_idx, thread_idx, []() { __syncthreads(); }))
+        return;
+
 
     using L2KBlockDependency = sched::L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K>;
 

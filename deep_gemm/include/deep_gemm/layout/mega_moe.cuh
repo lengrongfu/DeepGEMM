@@ -73,6 +73,12 @@ struct alignas(128) MegaMoESignals {
     uint32_t shared_l1_task_count[kNumDeviceLocalityDomains];
     uint32_t shared_l2_task_count[kNumDeviceLocalityDomains];
 
+    // SM90 entry fault tolerance uses the existing control-signal padding.
+    alignas(64) uint32_t ft_peer_epoch[8];
+    uint32_t ft_entry_epoch;
+    uint64_t ft_entry_fault;
+    uint64_t ft_entry_timeout_cycles;
+
     // Combine readiness: a peer sets `combine_ready_grid_idx[peer]` to the grid index + 1 that this rank pushed into
     // the peer's `peer_grid_idx` during dispatch, once its L2 writes into this rank are done.
     // Dispatch resets readiness before the pull barrier because graph replay can reuse grid indices.
@@ -94,6 +100,8 @@ struct alignas(128) MegaMoESignals {
     uint32_t shared_l2_full_count[kNumMaxSharedL2Blocks];
 };
 DG_STATIC_ASSERT(offsetof(MegaMoESignals, combine_ready_grid_idx) == 128, "Invalid control signal layout");
+DG_STATIC_ASSERT(offsetof(MegaMoESignals, ft_entry_fault) == 104, "Invalid FT fault offset");
+DG_STATIC_ASSERT(offsetof(MegaMoESignals, ft_entry_timeout_cycles) == 112, "Invalid FT timeout offset");
 
 struct Workspace {
     MegaMoESignals* signals;

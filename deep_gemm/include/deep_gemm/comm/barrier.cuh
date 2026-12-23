@@ -52,6 +52,58 @@ CUTLASS_DEVICE void grid_sync(const layout::Workspace& workspace,
     sync_scope();
 }
 
+// All CTAs are intact at entry, before any warp-specialized work starts.
+// A fault is terminal for this workspace; the caller allocates a new one.
+template <uint32_t kNumRanks, uint32_t kNumSMs, typename sync_scope_t>
+CUTLASS_DEVICE bool recoverable_entry_barrier(
+        const layout::Workspace& workspace, const layout::SymBuffer<kNumRanks>& sym_buffer,
+        uint32_t sm_idx, uint32_t thread_idx, const sync_scope_t& sync_scope) {
+    if constexpr (kNumRanks == 1 || kNumRanks > 8)
+        return true;
+    auto* signals = workspace.signals;
+    const auto timeout = ptx::ld_acq_sys(&signals->ft_entry_timeout_cycles);
+    if (timeout == 0)
+        return true;
+    grid_sync<kNumSMs, 3>(workspace, sm_idx, thread_idx, sync_scope);
+    // Prior launches completed on the same stream, so a sticky fault is
+    // visible to every CTA before this launch starts.
+    if (ptx::ld_acq_sys(&signals->ft_entry_fault) != 0)
+        return false;
+    // No CTA may set a fault before every CTA has checked the prior state.
+    grid_sync<kNumSMs, 3>(workspace, sm_idx, thread_idx, sync_scope);
+    if (sm_idx == 0) {
+        if (thread_idx == 0)
+            ++signals->ft_entry_epoch;
+        sync_scope();
+        if (thread_idx < kNumRanks) {
+            auto* remote = sym_buffer.map(&signals->ft_peer_epoch[sym_buffer.rank_idx], thread_idx);
+            asm volatile("st.release.sys.global.u32 [%0], %1;"
+                         :: "l"(remote), "r"(signals->ft_entry_epoch) : "memory");
+        }
+        sync_scope();
+        if (thread_idx == 0) {
+            const auto start = clock64();
+            while (true) {
+                uint64_t missing = 0;
+                #pragma unroll
+                for (uint32_t rank = 0; rank < kNumRanks; ++rank) {
+                    if (ptx::ld_acq_sys(&signals->ft_peer_epoch[rank]) < signals->ft_entry_epoch)
+                        missing |= 1ull << rank;
+                }
+                if (missing == 0)
+                    break;
+                if (clock64() - start >= timeout) {
+                    ptx::st_rel_sys(&signals->ft_entry_fault, missing);
+                    break;
+                }
+            }
+        }
+        sync_scope();
+    }
+    grid_sync<kNumSMs, 3>(workspace, sm_idx, thread_idx, sync_scope);
+    return ptx::ld_acq_sys(&signals->ft_entry_fault) == 0;
+}
+
 template <uint32_t kNumRanks, uint32_t kNumSMs, uint32_t kNumThreads, uint32_t kGridSyncIndex, uint32_t kTag, typename sync_scope_t>
 CUTLASS_DEVICE void nvlink_barrier(const layout::Workspace& workspace,
                                    const layout::SymBuffer<kNumRanks>& sym_buffer,
