@@ -73,7 +73,7 @@ struct alignas(128) MegaMoESignals {
     uint32_t shared_l1_task_count[kNumDeviceLocalityDomains];
     uint32_t shared_l2_task_count[kNumDeviceLocalityDomains];
 
-    // SM90 entry fault tolerance uses the existing control-signal padding.
+    // MegaMoE entry fault tolerance uses the existing control-signal padding.
     alignas(64) uint32_t ft_peer_epoch[8];
     uint32_t ft_entry_epoch;
     uint64_t ft_entry_fault;

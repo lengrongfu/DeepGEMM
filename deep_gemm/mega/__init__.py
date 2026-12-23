@@ -85,8 +85,8 @@ class SymmBuffer:
 
     def enable_entry_fault_tolerance(self, timeout_seconds: int):
         if self.group.size() > 8 or timeout_seconds <= 0:
-            raise ValueError("SM90 entry FT supports 1-8 ranks and a positive timeout")
-        # Match the SM90 barrier's nominal two-GHz timeout clock.
+            raise ValueError("MegaMoE entry FT supports 1-8 ranks and a positive timeout")
+        # Match the barrier's nominal two-GHz timeout clock.
         self.buffer[112:120].view(torch.int64).fill_(timeout_seconds * 2_000_000_000)
 
     def query_entry_fault(self) -> torch.Tensor:
