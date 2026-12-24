@@ -296,6 +296,17 @@ struct MegaMoEScheduler {
         task_info_empty_barriers[kPingPong ? sched_stage_idx : sched_stage_idx ^ 1].arrive(0u);
     }
 
+    CUTLASS_DEVICE int next_nonempty_expert(int current) const {
+        uint32_t next = kNumExpertsPerRank;
+        #pragma unroll
+        for (int i = kNumExpertsPerLane - 1; i >= 0; --i) {
+            const int idx = i * 32 + ptx::get_lane_idx();
+            if (idx > current and stored_num_tokens_per_expert[i] != 0)
+                next = idx;
+        }
+        return __reduce_min_sync(0xffffffff, next);
+    }
+
     CUTLASS_DEVICE uint32_t get_num_tokens(const uint32_t& expert_idx) const {
         uint32_t valid_value = 0;
         #pragma unroll
@@ -322,18 +333,25 @@ struct MegaMoEScheduler {
     }
 
     CUTLASS_DEVICE void fetch_expert_recv_count() {
-        // NOTES: each lane caches experts at indices (i * 32 + lane_idx)
-        #pragma unroll
-        for (uint32_t i = 0; i < kNumExpertsPerLane; ++ i) {
-            const auto expert_idx = i * 32 + ptx::get_lane_idx();
-            uint64_t value = 0;
-            if (expert_idx < kNumExpertsPerRank) {
-                do {
-                    value = ptx::ld_volatile(workspace.get_expert_recv_count_sum_ptr(expert_idx));
-                } while (static_cast<uint32_t>(value >> 32) != kNumSMs * kNumRanks);
+        const auto expected = kNumSMs * workspace.signals->active_count<kNumRanks>();
+        // Poll independent expert counters together on the FT path.
+        bool ready;
+        do {
+            ready = true;
+            #pragma unroll
+            for (uint32_t i = 0; i < kNumExpertsPerLane; ++ i) {
+                const auto expert_idx = i * 32 + ptx::get_lane_idx();
+                if (expert_idx < kNumExpertsPerRank) {
+                    uint64_t value;
+                    do {
+                        value = ptx::ld_volatile(workspace.get_expert_recv_count_sum_ptr(expert_idx));
+                    } while (not layout::kMegaMoEFT and static_cast<uint32_t>(value >> 32) != expected);
+                    if constexpr (layout::kMegaMoEFT)
+                        ready &= static_cast<uint32_t>(value >> 32) == expected;
+                    stored_num_tokens_per_expert[i] = static_cast<uint32_t>(value);
+                }
             }
-            stored_num_tokens_per_expert[i] = static_cast<uint32_t>(value);
-        }
+        } while (not ready);
         __syncwarp();
 
         num_total_m_blocks = get_num_total_pool_blocks();

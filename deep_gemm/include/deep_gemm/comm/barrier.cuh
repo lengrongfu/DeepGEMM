@@ -3,6 +3,7 @@
 #include <cutlass/arch/barrier.h>
 
 #include <deep_gemm/ptx/ld_st.cuh>
+#include <deep_gemm/ptx/utils.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
 #include <deep_gemm/layout/mega_moe.cuh>
 
@@ -52,56 +53,103 @@ CUTLASS_DEVICE void grid_sync(const layout::Workspace& workspace,
     sync_scope();
 }
 
+template <uint32_t kNumRanks>
+CUTLASS_DEVICE void check_entry(const layout::Workspace& workspace,
+                                const layout::SymBuffer<kNumRanks>& sym_buffer, uint32_t thread_idx) {
+    auto* signals = workspace.signals;
+    const auto timeout = signals->ft_entry_timeout_cycles;
+    const bool active = thread_idx < kNumRanks and thread_idx != sym_buffer.rank_idx and
+                        signals->active<kNumRanks>(thread_idx);
+    if (__all_sync(0xffffffff, timeout != 0 and signals->ft_entry_fault == 0)) {
+        const auto epoch = __shfl_sync(0xffffffff, signals->ft_entry_epoch + 1, 0);
+        if (thread_idx == 0)
+            signals->ft_entry_epoch = epoch;
+        if (active) {
+            auto* remote = signals->map(sym_buffer, &signals->ft_peer_epoch[sym_buffer.rank_idx], thread_idx);
+            asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(remote), "r"(epoch) : "memory");
+        }
+        // An individual notification is only a hint until the sender
+        // has released all its entry stores for this replay.
+        __syncwarp();
+        if (thread_idx == 0)
+            ptx::st_rel_sys(&signals->ft_entry_done, epoch);
+        const auto start = clock64();
+        bool pending = active;
+        while (true) {
+            if (pending and ptx::ld_acq_sys(&signals->ft_peer_epoch[thread_idx]) == epoch) {
+                auto* done = signals->map(sym_buffer, &signals->ft_entry_done, thread_idx);
+                if (ptx::ld_acq_sys(done) == epoch)
+                    pending = false;
+            }
+            const auto missing = __ballot_sync(0xffffffff, pending);
+            if (missing == 0)
+                break;
+            if (__any_sync(0xffffffff, clock64() - start >= timeout)) {
+                if (thread_idx == 0)
+                    ptx::st_rel_sys(&signals->ft_entry_fault, static_cast<uint64_t>(missing));
+                break;
+            }
+        }
+    }
+}
+
 // All CTAs are intact at entry, before any warp-specialized work starts.
-// A fault is terminal for this workspace; the caller allocates a new one.
+// A fault remains sticky until the host quiesces and resets the workspace.
 template <uint32_t kNumRanks, uint32_t kNumSMs, typename sync_scope_t>
 CUTLASS_DEVICE bool recoverable_entry_barrier(
         const layout::Workspace& workspace, const layout::SymBuffer<kNumRanks>& sym_buffer,
         uint32_t sm_idx, uint32_t thread_idx, const sync_scope_t& sync_scope) {
-    if constexpr (kNumRanks == 1 || kNumRanks > 8)
+    if constexpr (not layout::kMegaMoEFT)
         return true;
+    cudaGridDependencySynchronize();
+    if constexpr (kNumRanks == 1 or kNumRanks > 8)
+        return true;
+    if (sm_idx == 0 and thread_idx < 32)
+        check_entry(workspace, sym_buffer, thread_idx);
+    grid_sync<kNumSMs, 3>(workspace, sm_idx, thread_idx, sync_scope);
+    return ptx::ld_acq_sys(&workspace.signals->ft_entry_fault) == 0;
+}
+
+// Publish once in the sender's mapped allocation. A partially delivered
+// notification can never substitute for completion of the whole phase.
+template <bool kClean, uint32_t kNumRanks>
+CUTLASS_DEVICE void publish_and_wait(const layout::Workspace& workspace,
+                                    const layout::SymBuffer<kNumRanks>& sym_buffer,
+                                    uint32_t lane, uint64_t timeout) {
     auto* signals = workspace.signals;
-    const auto timeout = ptx::ld_acq_sys(&signals->ft_entry_timeout_cycles);
-    if (timeout == 0)
-        return true;
-    grid_sync<kNumSMs, 3>(workspace, sm_idx, thread_idx, sync_scope);
-    // Prior launches completed on the same stream, so a sticky fault is
-    // visible to every CTA before this launch starts.
-    if (ptx::ld_acq_sys(&signals->ft_entry_fault) != 0)
-        return false;
-    // No CTA may set a fault before every CTA has checked the prior state.
-    grid_sync<kNumSMs, 3>(workspace, sm_idx, thread_idx, sync_scope);
-    if (sm_idx == 0) {
-        if (thread_idx == 0)
-            ++signals->ft_entry_epoch;
-        sync_scope();
-        if (thread_idx < kNumRanks) {
-            auto* remote = sym_buffer.map(&signals->ft_peer_epoch[sym_buffer.rank_idx], thread_idx);
-            asm volatile("st.release.sys.global.u32 [%0], %1;"
-                         :: "l"(remote), "r"(signals->ft_entry_epoch) : "memory");
+    const auto epoch = signals->ft_entry_epoch;
+    auto* done = kClean ? &signals->ft_clean_done : &signals->ft_dispatch_done;
+    const bool active = lane < kNumRanks and signals->active<kNumRanks>(lane);
+    if constexpr (kClean) {
+        // Poll local notifications before reading the peer over NVLink.
+        if (active) {
+            auto* remote = signals->map(sym_buffer, &signals->ft_clean_epoch[sym_buffer.rank_idx], lane);
+            asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(remote), "r"(epoch) : "memory");
         }
-        sync_scope();
-        if (thread_idx == 0) {
-            const auto start = clock64();
-            while (true) {
-                uint64_t missing = 0;
-                #pragma unroll
-                for (uint32_t rank = 0; rank < kNumRanks; ++rank) {
-                    if (ptx::ld_acq_sys(&signals->ft_peer_epoch[rank]) < signals->ft_entry_epoch)
-                        missing |= 1ull << rank;
-                }
-                if (missing == 0)
-                    break;
-                if (clock64() - start >= timeout) {
-                    ptx::st_rel_sys(&signals->ft_entry_fault, missing);
-                    break;
-                }
-            }
-        }
-        sync_scope();
+        __syncwarp();
     }
-    grid_sync<kNumSMs, 3>(workspace, sm_idx, thread_idx, sync_scope);
-    return ptx::ld_acq_sys(&signals->ft_entry_fault) == 0;
+    if (lane == 0)
+        ptx::st_rel_sys(done, epoch);
+    const auto start = clock64();
+    bool pending = active;
+    while (true) {
+        if (pending) {
+            bool notified = true;
+            if constexpr (kClean)
+                notified = ptx::ld_acq_sys(&signals->ft_clean_epoch[lane]) == epoch and
+                           ptx::ld_acq_sys(workspace.get_combine_ready_grid_idx_ptr(lane)) == ptx::get_grid_idx() + 1;
+            if (notified and ptx::ld_acq_sys(signals->map(sym_buffer, done, lane)) == epoch)
+                pending = false;
+        }
+        const auto missing = __ballot_sync(0xffffffff, pending);
+        if (missing == 0)
+            return;
+        if (__any_sync(0xffffffff, clock64() - start >= timeout)) {
+            if (lane == 0)
+                ptx::st_rel_sys(&signals->ft_entry_fault, static_cast<uint64_t>(missing));
+            return;
+        }
+    }
 }
 
 template <uint32_t kNumRanks, uint32_t kNumSMs, uint32_t kNumThreads, uint32_t kGridSyncIndex, uint32_t kTag, typename sync_scope_t>
@@ -125,14 +173,14 @@ CUTLASS_DEVICE void nvlink_barrier(const layout::Workspace& workspace,
         auto* signal_ptr = workspace.get_nvl_barrier_signal_ptr(signal_phase);
 
         // Send signals to remote ranks
-        if (thread_idx < kNumRanks)
-            ptx::red_add_rel_sys(sym_buffer.map(signal_ptr, thread_idx), signal_sign ? -1 : 1);
+        if (thread_idx < kNumRanks and workspace.signals->active<kNumRanks>(thread_idx))
+            ptx::red_add_rel_sys(workspace.signals->map(sym_buffer, signal_ptr, thread_idx), signal_sign ? -1 : 1);
         sync_scope();
 
         // Update status and wait arrival
         if (thread_idx == 0) {
             ptx::red_add(counter_ptr, 1);
-            const int target = signal_sign ? 0 : static_cast<int>(kNumRanks);
+            const int target = signal_sign ? 0 : static_cast<int>(workspace.signals->active_count<kNumRanks>());
             wait_until([&]() { return ptx::ld_acq_sys(signal_ptr) == target; }, [&]() {
                 printf("DeepGEMM NVLink barrier timeout: rank=%d, counter=%d, signal=%d, target=%d, phase=%d, sign=%d, tag=%d\n",
                        sym_buffer.rank_idx, *counter_ptr, ptx::ld_acq_sys(signal_ptr), target, signal_phase, signal_sign, kTag);
@@ -145,6 +193,34 @@ CUTLASS_DEVICE void nvlink_barrier(const layout::Workspace& workspace,
         grid_sync<kNumSMs, kGridSyncIndex>(workspace, sm_idx, thread_idx, sync_scope);
 }
 
+
+template <uint32_t kNumRanks, uint32_t kNumSMs, uint32_t kNumThreads,
+          uint32_t kGridSyncIndex, uint32_t kTag, typename sync_scope_t>
+CUTLASS_DEVICE void finish_dispatch(const layout::Workspace& workspace,
+                                    const layout::SymBuffer<kNumRanks>& sym_buffer,
+                                    uint32_t sm_idx, uint32_t thread_idx,
+                                    const sync_scope_t& sync_scope) {
+    const auto timeout = layout::kMegaMoEFT ? workspace.signals->ft_entry_timeout_cycles : 0;
+    if (timeout == 0) {
+        nvlink_barrier<kNumRanks, kNumSMs, kNumThreads, kGridSyncIndex, kTag>(
+            workspace, sym_buffer, sm_idx, thread_idx, sync_scope, true, false);
+        return;
+    }
+    grid_sync<kNumSMs, kGridSyncIndex>(workspace, sm_idx, thread_idx, sync_scope);
+    if (sm_idx == 0 and thread_idx < 32) {
+        publish_and_wait<true>(workspace, sym_buffer, thread_idx, timeout);
+        // The epilogue may reduce ready inputs, but must not store before this decision.
+        __syncwarp();
+        if (thread_idx == 0)
+            ptx::st_rel(&workspace.signals->ft_clean_checked, workspace.signals->ft_entry_epoch);
+    }
+}
+
+CUTLASS_DEVICE bool wait_clean_decision(const layout::MegaMoESignals* signals) {
+    const auto epoch = signals->ft_entry_epoch;
+    while (ptx::ld_acq_gpu(&signals->ft_clean_checked) != epoch) {}
+    return __all_sync(0xffffffff, ptx::ld_acq_gpu(&signals->ft_entry_fault) == 0);
+}
 
 template <uint32_t kNumRanks, uint32_t kNumSMs, uint32_t kNumThreads,
           uint32_t kGridSyncIndex, uint32_t kTag, typename sync_scope_t>

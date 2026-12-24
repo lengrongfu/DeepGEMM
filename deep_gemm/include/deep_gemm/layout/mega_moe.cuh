@@ -55,6 +55,18 @@ struct TokenSrcMetadata {
         rank_idx(rank_idx), token_idx(token_idx), topk_idx(topk_idx) {}
 };
 
+#ifdef DG_MEGA_MOE_FT
+constexpr bool kMegaMoEFT = true;
+#else
+constexpr bool kMegaMoEFT = false;
+#endif
+
+// Topology changes only while quiescent, so the read-only cache is safe.
+struct MegaMoETopology {
+    uint32_t active_mask;
+    alignas(8) long long peer_offsets[8];
+};
+
 struct alignas(128) MegaMoESignals {
     static constexpr uint32_t kNumMaxGridSyncCounters = 4;
     static constexpr uint32_t kNumMaxExperts = 2048;
@@ -73,11 +85,49 @@ struct alignas(128) MegaMoESignals {
     uint32_t shared_l1_task_count[kNumDeviceLocalityDomains];
     uint32_t shared_l2_task_count[kNumDeviceLocalityDomains];
 
-    // MegaMoE entry fault tolerance uses the existing control-signal padding.
+    // Fixed offsets shared with SymmBuffer.
     alignas(64) uint32_t ft_peer_epoch[8];
     uint32_t ft_entry_epoch;
     uint64_t ft_entry_fault;
     uint64_t ft_entry_timeout_cycles;
+    MegaMoETopology ft_topology;
+    uint32_t ft_clean_epoch[8];
+    uint64_t ft_dispatch_done;
+    uint64_t ft_clean_done;
+    uint64_t ft_entry_done;
+    uint64_t ft_clean_checked;
+
+    template <uint32_t kNumRanks>
+    CUTLASS_DEVICE bool active(uint32_t rank) const {
+        if constexpr (not kMegaMoEFT or kNumRanks > 8)
+            return true;
+#if defined(__CUDA_ARCH__)
+        return (__ldg(&ft_topology.active_mask) >> rank) & 1;
+#else
+        return true;
+#endif
+    }
+
+    template <uint32_t kNumRanks>
+    CUTLASS_DEVICE uint32_t active_count() const {
+        if constexpr (not kMegaMoEFT or kNumRanks > 8)
+            return kNumRanks;
+#if defined(__CUDA_ARCH__)
+        return __popc(__ldg(&ft_topology.active_mask));
+#else
+        return kNumRanks;
+#endif
+    }
+
+    template <uint32_t kNumRanks, typename T>
+    CUTLASS_DEVICE T* map(const SymBuffer<kNumRanks>& buffer, T* ptr, uint32_t rank) const {
+#if defined(__CUDA_ARCH__)
+        if constexpr (kMegaMoEFT and kNumRanks <= 8) {
+            return reinterpret_cast<T*>(reinterpret_cast<int64_t>(ptr) + __ldg(ft_topology.peer_offsets + rank));
+        }
+#endif
+        return buffer.map(ptr, rank);
+    }
 
     // Combine readiness: a peer sets `combine_ready_grid_idx[peer]` to the grid index + 1 that this rank pushed into
     // the peer's `peer_grid_idx` during dispatch, once its L2 writes into this rank are done.
@@ -99,9 +149,11 @@ struct alignas(128) MegaMoESignals {
     // Shared-expert signals
     uint32_t shared_l2_full_count[kNumMaxSharedL2Blocks];
 };
-DG_STATIC_ASSERT(offsetof(MegaMoESignals, combine_ready_grid_idx) == 128, "Invalid control signal layout");
+DG_STATIC_ASSERT(sizeof(MegaMoETopology) == 72, "Invalid FT topology size");
+DG_STATIC_ASSERT(offsetof(MegaMoESignals, combine_ready_grid_idx) == 256, "Invalid control signal layout");
 DG_STATIC_ASSERT(offsetof(MegaMoESignals, ft_entry_fault) == 104, "Invalid FT fault offset");
 DG_STATIC_ASSERT(offsetof(MegaMoESignals, ft_entry_timeout_cycles) == 112, "Invalid FT timeout offset");
+DG_STATIC_ASSERT(offsetof(MegaMoESignals, ft_topology) == 120, "Invalid FT topology offset");
 
 struct Workspace {
     MegaMoESignals* signals;

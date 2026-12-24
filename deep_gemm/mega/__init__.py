@@ -1,5 +1,6 @@
 import torch
 import types
+from contextlib import ExitStack
 import warnings
 from typing import Tuple, Optional, Union
 from ..utils.math import align
@@ -24,6 +25,8 @@ def _validate_activation(activation: str) -> None:
 
 
 class SymmBuffer:
+    FT_FIXED_SLOTS_VERSION = 1
+
     def __init__(self, group: dist.ProcessGroup,
                  num_experts: int,
                  num_max_tokens_per_rank: int, num_topk: int,
@@ -31,7 +34,8 @@ class SymmBuffer:
                  num_shared_experts: int = 0,
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
-                 base: Optional['SymmBuffer'] = None):
+                 base: Optional['SymmBuffer'] = None,
+                 isolated: bool = False):
         # Align token count
         num_max_tokens_per_rank = align(num_max_tokens_per_rank, _C.get_token_alignment_for_mega_moe())
 
@@ -55,7 +59,17 @@ class SymmBuffer:
             mma_type, activation,
             num_shared_experts
         )
-        if base is None:
+        self._mappings = ExitStack()
+        self._epoch = -1
+        self._enable_ft = False
+        if isolated:
+            if base is not None or not 2 <= group.size() <= 8:
+                raise ValueError("Isolated buffer requires 2-8 fixed slots and no base")
+            self.buffer = symm_mem.empty(num_bytes, dtype=torch.int8, device='cuda')
+            self.buffer.zero_()
+            self.handle = types.SimpleNamespace(buffer_ptrs=[self.buffer.data_ptr()] * group.size())
+            self._install({group.rank(): self.buffer.data_ptr()}, 0)
+        elif base is None:
             allocator = torch if group.size() == 1 else symm_mem
             self.buffer = allocator.empty(num_bytes, dtype=torch.int8, device='cuda')
             self.handle = (
@@ -72,6 +86,8 @@ class SymmBuffer:
             assert num_bytes <= base.buffer.nbytes, \
                 (f'The reused Mega MoE config requires {num_bytes} bytes, '
                  f'but the symmetric buffer only has {base.buffer.nbytes} bytes')
+            if base._enable_ft:
+                raise ValueError("Cannot alias a fault-tolerant workspace")
             self.buffer = base.buffer
             self.handle = base.handle
 
@@ -84,15 +100,70 @@ class SymmBuffer:
          self.l2_acts, self.l2_acts_sf) = slice_input_buffers(self.buffer)
 
     def enable_entry_fault_tolerance(self, timeout_seconds: int):
+        """Select the FT JIT variant before capture. Timeout updates remain replayable."""
         if self.group.size() > 8 or timeout_seconds <= 0:
             raise ValueError("MegaMoE entry FT supports 1-8 ranks and a positive timeout")
+        if not self._enable_ft:
+            self._write_topology(dict(enumerate(self.handle.buffer_ptrs)))
         # Match the barrier's nominal two-GHz timeout clock.
         self.buffer[112:120].view(torch.int64).fill_(timeout_seconds * 2_000_000_000)
+
+    def _write_topology(self, peers: dict[int, int]):
+        size, rank = self.group.size(), self.group.rank()
+        base = self.buffer.data_ptr()
+        if not 1 <= size <= 8 or peers.get(rank) != base:
+            raise ValueError("Invalid local slot or capacity")
+        offsets = [0] * 8
+        mask = 0
+        for slot, ptr in peers.items():
+            if not 0 <= slot < size or ptr <= 0 or ptr % 128 or (slot != rank and ptr == base):
+                raise ValueError("Invalid MegaMoE peer mapping")
+            mask |= 1 << slot
+            offsets[slot] = ptr - base
+        self.buffer[120:192].view(torch.int64).copy_(
+            torch.tensor([mask, *offsets], dtype=torch.int64, device='cpu'))
+        self._enable_ft = True
+
+    @torch.inference_mode()
+    def set_topology(self, peers: dict[int, int], epoch: int):
+        """Reset a quiesced workspace while preserving the timeout and topology."""
+        self._install(peers, epoch)
+
+    def _install(self, peers, epoch):
+        if epoch <= self._epoch:
+            raise ValueError("Invalid topology generation")
+        self._write_topology(peers)
+        self.buffer[:112].zero_()
+        self.buffer[192:].zero_()
+        self._epoch = epoch
+
+    def export_peer(self):
+        from .peers import export_buffer
+        return export_buffer(self.buffer)
+
+    def connect_peers(self, descriptors, epoch: int):
+        """All participants must be quiescent until each has installed its mappings."""
+        from .peers import map_buffer
+        if len(descriptors) != self.group.size():
+            raise ValueError("Peer descriptors must cover all fixed slots")
+        with ExitStack() as staged:
+            local = self.group.rank()
+            if any(x is None for x in descriptors):
+                raise ValueError("Missing peer descriptor")
+            peers = {i: self.buffer.data_ptr() if i == local else map_buffer(self.buffer, desc, staged)
+                     for i, desc in enumerate(descriptors)}
+            self._install(peers, epoch)
+            ptrs = [peers.get(i, self.buffer.data_ptr()) for i in range(self.group.size())]
+            torch.cuda.current_stream(self.buffer.device).synchronize()
+            old, self._mappings = self._mappings, staged.pop_all()
+            self.handle = types.SimpleNamespace(buffer_ptrs=ptrs)
+            old.close()
 
     def query_entry_fault(self) -> torch.Tensor:
         return self.buffer[104:112].view(torch.int64)
 
     def destroy(self):
+        self._mappings.close()
         self.handle = None
         self.buffer = None
         self.group = None
@@ -108,7 +179,8 @@ def get_symm_buffer_for_mega_moe(group: dist.ProcessGroup,
                                  num_shared_experts: int = 0,
                                  use_fp8_dispatch: Union[bool, None] = None,
                                  mma_type: str = 'fp8xfp4',
-                                 activation: str = 'swiglu') -> SymmBuffer:
+                                 activation: str = 'swiglu',
+                                 isolated: bool = False) -> SymmBuffer:
     # Backward compat: derive `mma_type` from `use_fp8_dispatch` if provided
     if use_fp8_dispatch is not None:
         assert use_fp8_dispatch == (mma_type.split('x')[0] == 'fp8')
@@ -122,7 +194,7 @@ def get_symm_buffer_for_mega_moe(group: dist.ProcessGroup,
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
         num_shared_experts,
-        mma_type=mma_type, activation=activation
+        mma_type=mma_type, activation=activation, isolated=isolated
     )
 
 
@@ -336,7 +408,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         activation, activation_clamp,
         fast_math,
         activation_alpha, activation_beta,
-        num_tokens_for_block_m
+        num_tokens_for_block_m, sym_buffer._enable_ft
     )
 
 def fp4_fp4_mega_moe(y: torch.Tensor,

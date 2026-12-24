@@ -514,6 +514,7 @@ def fp8_fp4_mega_moe(
     activation_alpha,
     activation_beta,
     num_tokens_for_block_m=None,
+    enable_ft=False,
 ):
     return _torch_ops.fp8_fp4_mega_moe(
         y,
@@ -539,6 +540,7 @@ def fp8_fp4_mega_moe(
         activation_alpha,
         activation_beta,
         num_tokens_for_block_m,
+        enable_ft,
     )
 
 

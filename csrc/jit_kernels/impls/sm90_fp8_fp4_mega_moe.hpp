@@ -31,6 +31,7 @@ static void sm90_fp8_fp4_mega_moe(
     const int& num_shared_experts,
     const int& num_tokens, const int& num_tokens_for_block_m, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
+    const bool enable_ft,
     const float& activation_clamp,
     const bool& clamp_after_silu,
     const float& activation_alpha,
@@ -120,6 +121,7 @@ static void sm90_fp8_fp4_mega_moe(
 
     // Compile
     const auto kernel = jit->compile("sm90_fp8_fp4_mega_moe", std::format(R"(
+{}
 #define DG_NO_DEVICE_PRINTF
 // __builtin_unreachable tells ptxas the trap never returns, avoiding spills
 #define DG_DEVICE_ASSERT(cond) do {{ if (not (cond)) {{ asm("trap;"); __builtin_unreachable(); }} }} while (0)
@@ -151,7 +153,7 @@ static void __instantiate_kernel() {{
         {}
     >);
 }};
-)", num_max_tokens_per_rank,
+)", enable_ft ? "#define DG_MEGA_MOE_FT" : "", num_max_tokens_per_rank,
         hidden, intermediate_hidden,
         num_experts, num_shared_experts,
         num_topk,

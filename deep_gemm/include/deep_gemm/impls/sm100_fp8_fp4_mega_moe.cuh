@@ -96,7 +96,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     DG_STATIC_ASSERT(kNumExperts % kNumRanks == 0, "Invalid number of experts or ranks");
 
     // Thread indices
-    const bool is_leader_cta = cute::block_rank_in_cluster() == 0;
     const uint32_t sm_idx = blockIdx.x;
     const uint32_t thread_idx = threadIdx.x;
     const uint32_t warp_idx = cutlass::canonical_warp_idx_sync();
@@ -135,10 +134,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         kNumSharedExperts
     );
     const auto workspace = buffer.workspace;
-
-    if (not comm::recoverable_entry_barrier<kNumRanks, kNumSMs>(
-            workspace, sym_buffer, sm_idx, thread_idx, []() { __syncthreads(); }))
-        return;
+    const auto* peers = workspace.signals;
 
     using L2KBlockDependency = sched::L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K>;
 
@@ -345,32 +341,34 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t kDispatchGridSyncIndex = 0;
     constexpr uint32_t kEpilogueGridSyncIndex = 1;
 
+    const auto ft_timeout = layout::kMegaMoEFT ? peers->ft_entry_timeout_cycles : 0;
+
+    // Dispatch warps
+    DG_STATIC_ASSERT(kNumTopk <= 32, "Invalid number of topk");
+    constexpr uint32_t kNumActivateLanes = kNumTokensPerWarp * kNumTopk;
+    const auto read_topk_idx = [&](const auto& process) {
+        // TODO: figure out better unrolling
+        // Now, `unroll` is better than `unroll 8`
+        #pragma unroll
+        for (uint32_t i = (sm_idx * kNumDispatchWarps + warp_idx) * kNumTokensPerWarp;
+             i < num_tokens;
+             i += kNumSMs * kNumDispatchWarps * kNumTokensPerWarp) {
+            // Allocate slots for each token-topk
+            int expert_idx = -1;
+            if (i + (lane_idx / kNumTopk) < num_tokens and lane_idx < kNumActivateLanes) {
+                expert_idx = static_cast<int>(
+                    buffer.input_topk_idx_buffer.get_base_ptr<int64_t>()[i * kNumTopk + lane_idx]);
+                if (expert_idx >= 0 and peers->active<kNumRanks>(expert_idx / kNumExpertsPerRank))
+                    process(i * kNumTopk + lane_idx, expert_idx);
+            }
+            __syncwarp();
+        }
+    };
+
     // Different warp roles
     if (warp_idx < kNumDispatchWarps) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumDispatchRegisters>();
-
-        // Dispatch warps
-        DG_STATIC_ASSERT(kNumTopk <= 32, "Invalid number of topk");
-        constexpr uint32_t kNumActivateLanes = kNumTokensPerWarp * kNumTopk;
-        const auto read_topk_idx = [&](const auto& process) {
-            // TODO: figure out better unrolling
-            // Now, `unroll` is better than `unroll 8`
-            #pragma unroll
-            for (uint32_t i = (sm_idx * kNumDispatchWarps + warp_idx) * kNumTokensPerWarp;
-                 i < num_tokens;
-                 i += kNumSMs * kNumDispatchWarps * kNumTokensPerWarp) {
-                // Allocate slots for each token-topk
-                int expert_idx = -1;
-                if (i + (lane_idx / kNumTopk) < num_tokens and lane_idx < kNumActivateLanes) {
-                    expert_idx = static_cast<int>(
-                        buffer.input_topk_idx_buffer.get_base_ptr<int64_t>()[i * kNumTopk + lane_idx]);
-                    if (expert_idx >= 0)
-                        process(i * kNumTopk + lane_idx, expert_idx);
-                }
-                __syncwarp();
-            }
-        };
 
         // Count experts' tokens
         read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
@@ -386,57 +384,100 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 ptx::atomic_add(workspace.get_expert_send_count_ptr(i), send_value));
         }
         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
-
+    } else if (layout::kMegaMoEFT and sm_idx == 0 and warp_idx == kNumDispatchWarps) {
+        // Overlap the entry handshake with the local histogram. No peer payload writes yet.
+        comm::check_entry(workspace, sym_buffer, lane_idx);
+    }
+    if constexpr (layout::kMegaMoEFT) {
+        comm::grid_sync<kNumSMs, 3>(workspace, sm_idx, thread_idx,
+            []() { ptx::sync_unaligned(kNumThreads, 15); });
+        if (ptx::ld_acq_sys(&peers->ft_entry_fault) != 0) {
+            if (warp_idx == 3)
+                Allocator().free(0, kNumTmemCols);
+            return;
+        }
+    }
+    if (warp_idx < kNumDispatchWarps) {
         // Write source indices (~2 us with 512 tokens)
         read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
             const auto dst_rank_idx = expert_idx / kNumExpertsPerRank;
             const auto dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
             const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
                 expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
-            *sym_buffer.map(dst_ptr, dst_rank_idx) = token_topk_idx;
+            *peers->map(sym_buffer, dst_ptr, dst_rank_idx) = token_topk_idx;
         });
 
-        // Grid sync
-        comm::grid_sync<kNumSMs, kDispatchGridSyncIndex>(
-            workspace, sm_idx, thread_idx,
-            [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }
-        );
+        // FT already synchronized all counts at entry. Its dispatch barrier
+        // covers both source indices and counts before any peer can pull.
+        if constexpr (not layout::kMegaMoEFT)
+            comm::grid_sync<kNumSMs, kDispatchGridSyncIndex>(
+                workspace, sm_idx, thread_idx,
+                [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); });
 
         // Write expert count
         if (sm_idx == 0) {
             // CUDA graph replay can reuse grid IDs. Clear local readiness before the pull barrier,
             // which separates these resets from every peer's current L2 completion notification.
             DG_STATIC_ASSERT(kNumRanks <= kNumDispatchThreads, "Insufficient threads for the grid index push");
-            if (thread_idx < kNumRanks) {
+            if (thread_idx < kNumRanks and peers->active<kNumRanks>(thread_idx)) {
                 ptx::st_rel_sys(workspace.get_combine_ready_grid_idx_ptr(thread_idx), uint64_t(0));
-                *sym_buffer.map(workspace.get_peer_grid_idx_ptr(sym_buffer.rank_idx), thread_idx) = ptx::get_grid_idx() + 1;
+                *peers->map(sym_buffer, workspace.get_peer_grid_idx_ptr(sym_buffer.rank_idx), thread_idx) = ptx::get_grid_idx() + 1;
             }
             __syncwarp();
+        }
 
+        // Scatter peer writes across CTAs instead of serializing them on CTA 0.
+        constexpr bool kParallelPublish = kNumExperts > kNumDispatchThreads;
+        if (kParallelPublish or sm_idx == 0) {
+            constexpr auto kPublishThreads = kNumDispatchThreads * (kParallelPublish ? kNumSMs : 1);
             #pragma unroll
-            for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
+            for (uint32_t i = sm_idx * kNumDispatchThreads + thread_idx; i < kNumExperts; i += kPublishThreads) {
                 const auto dst_rank_idx = i / kNumExpertsPerRank;
+                if (not peers->active<kNumRanks>(dst_rank_idx))
+                    continue;
                 const auto dst_local_expert_idx = i % kNumExpertsPerRank;
                 const auto expert_status = *workspace.get_expert_send_count_ptr(i);
-                *sym_buffer.map(
+                *peers->map(sym_buffer,
                     workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, dst_local_expert_idx),
                     dst_rank_idx) = expert_status & 0xffffffff;
                 ptx::atomic_add_sys(
-                    sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(dst_local_expert_idx), dst_rank_idx),
+                    peers->map(sym_buffer, workspace.get_expert_recv_count_sum_ptr(dst_local_expert_idx), dst_rank_idx),
                     expert_status);
             }
         }
         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
 
-        // Barrier before pulling
-        comm::nvlink_barrier<kNumRanks, kNumSMs, kNumDispatchThreads,
-                             kDispatchGridSyncIndex, kBeforeDispatchPullBarrierTag>(
-            workspace, sym_buffer, sm_idx, thread_idx,
-            [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); },
-            /* After the grid sync above, there is no more writes by other SMs (except 0) */ false,
-            /* After the NVLink barrier, there is a grid sync */ true
-        );
+        if (ft_timeout == 0) {
+            comm::nvlink_barrier<kNumRanks, kNumSMs, kNumDispatchThreads,
+                                 kDispatchGridSyncIndex, kBeforeDispatchPullBarrierTag>(
+                workspace, sym_buffer, sm_idx, thread_idx,
+                [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); },
+                kParallelPublish or layout::kMegaMoEFT, true);
+        } else {
+            if constexpr (kParallelPublish or layout::kMegaMoEFT)
+                comm::grid_sync<kNumSMs, kDispatchGridSyncIndex>(
+                    workspace, sm_idx, thread_idx,
+                    [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); });
+            if (sm_idx == 0 and thread_idx < 32)
+                comm::publish_and_wait<false>(workspace, sym_buffer, thread_idx, ft_timeout);
+        }
+    }
 
+    // Keep all roles out of scheduler and TMA waits until counts are complete.
+    // Barrier 0 is still in use by dispatch while the other warps arrive.
+    if (ft_timeout != 0) {
+        comm::grid_sync<kNumSMs, 3>(workspace, sm_idx, thread_idx,
+            []() { ptx::sync_unaligned(kNumThreads, 15); });
+        if (ptx::ld_acq_sys(&peers->ft_entry_fault) != 0) {
+            if (warp_idx == 3)
+                Allocator().free(0, kNumTmemCols);
+            return;
+        }
+    }
+
+    // Keep the leader predicate after both early exits to avoid predicating the MMA loop.
+    const bool is_leader_cta = cute::block_rank_in_cluster() == 0;
+    if (warp_idx < kNumDispatchWarps) {
         // Ensure the epilogue barrier cannot run with the pull barrier
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
@@ -460,7 +501,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             // Advance expert until within the range
             int old_expert_idx = current_expert_idx;
             while (token_idx >= expert_end_idx) {
-                if (++ current_expert_idx >= kNumExpertsPerRank)
+                if constexpr (layout::kMegaMoEFT)
+                    current_expert_idx = scheduler.next_nonempty_expert(current_expert_idx);
+                else
+                    ++current_expert_idx;
+                if (current_expert_idx >= kNumExpertsPerRank)
                     break;
 
                 // Update pool block offset for the new expert
@@ -559,7 +604,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 while (ptx::ld_acq(empty_ptr) < l1_empty_count_target);
             }
 
-            const auto src_base_ptr = sym_buffer.map(
+            const auto src_base_ptr = peers->map(sym_buffer,
                 buffer.input_token_buffer.get_data_buffer(src_token_idx).get_base_ptr(), current_rank_in_expert_idx);
             const auto dst_base_ptr = buffer.l1_token_buffer.get_data_buffer(pool_token_idx % kNumRingTokens).get_base_ptr();
             const auto issue_and_wait_pull_store = [&](const uint32_t& i) {
@@ -586,14 +631,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             __syncwarp();
 
             // Load the weight first, so that its remote latency overlaps with the SF copy below
-            const auto weight = *sym_buffer.map(
+            const auto weight = *peers->map(sym_buffer,
                 buffer.input_topk_weights_buffer.get_base_ptr<float>() + src_token_topk_idx,
                 current_rank_in_expert_idx);
 
             // Load and store SF (overlaps with last chunk's TMA load from remote)
             constexpr uint32_t kNumSFUint32 = kHidden / 128;
             DG_STATIC_ASSERT(kNumSFUint32 > 0 and kHidden % 128 == 0, "Invalid SF");
-            const auto remote_sf_ptr = sym_buffer.map(
+            const auto remote_sf_ptr = peers->map(sym_buffer,
                 buffer.input_sf_buffer.get_data_buffer(src_token_idx).get_base_ptr<uint32_t>(),
                 current_rank_in_expert_idx);
             const auto local_sf_ptr = buffer.l1_sf_buffer.get_base_ptr<uint32_t>();
@@ -689,14 +734,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             }
         }
 
-        // Wait for all ranks to finish cleaning
-        comm::nvlink_barrier<kNumRanks, kNumSMs, kNumDispatchThreads,
-                             kDispatchGridSyncIndex, kAfterWorkspaceCleanBarrierTag>(
+        comm::finish_dispatch<kNumRanks, kNumSMs, kNumDispatchThreads,
+                              kDispatchGridSyncIndex, kAfterWorkspaceCleanBarrierTag>(
             workspace, sym_buffer, sm_idx, thread_idx,
-            [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); },
-            /* Before the NVLink barrier, there is a grid sync */ true,
-            /* At the end of kernel does not need to sync */ false
-        );
+            [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); });
     } else if (warp_idx == kNumDispatchWarps) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
@@ -1370,7 +1411,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         const auto dst_ptr = math::advance_ptr<float4>(
                             dst_token.get_base_ptr(),
                             n_idx * static_cast<uint32_t>(sizeof(nv_bfloat16)) + (lane_idx % 16) * static_cast<uint32_t>(sizeof(float4)));
-                        *sym_buffer.map(dst_ptr, dst_rank_idx) = packed;
+                        *peers->map(sym_buffer, dst_ptr, dst_rank_idx) = packed;
                     }
                 }
 
@@ -1427,7 +1468,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         // Peers' grid indices for tagging their combine readiness; the load overlaps with the grid sync
         DG_STATIC_ASSERT(kNumRanks <= kNumEpilogueThreads, "Insufficient threads for combine readiness");
         uint64_t peer_grid_idx = 0;
-        if (sm_idx == 0 and epilogue_thread_idx < kNumRanks)
+        if (sm_idx == 0 and epilogue_thread_idx < kNumRanks and peers->active<kNumRanks>(epilogue_thread_idx))
             peer_grid_idx = *workspace.get_peer_grid_idx_ptr(epilogue_thread_idx);
 
         // All local L2 writes are done after this grid sync
@@ -1437,12 +1478,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         );
 
         // Notify remote ranks; ordered before the cleanup barrier by the dispatch/epilogue sync below
-        if (sm_idx == 0 and epilogue_thread_idx < kNumRanks)
-            ptx::st_rel_sys(sym_buffer.map(workspace.get_combine_ready_grid_idx_ptr(sym_buffer.rank_idx), epilogue_thread_idx), peer_grid_idx);
+        if (sm_idx == 0 and epilogue_thread_idx < kNumRanks and peers->active<kNumRanks>(epilogue_thread_idx))
+            ptx::st_rel_sys(peers->map(sym_buffer, workspace.get_combine_ready_grid_idx_ptr(sym_buffer.rank_idx), epilogue_thread_idx), peer_grid_idx);
 
         // Barrier with dispatch warps, so that they can do clean workspace
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
+        const bool protected_combine = ft_timeout != 0;
         // Iterate over all token chunks, 1 token 1 topk latency: ~3 us
         const auto grid_idx = ptx::get_grid_idx() + 1;
         for (uint32_t token_chunk_idx = epilogue_warp_idx * kNumSMs + sm_idx; token_chunk_idx < num_tokens * kNumChunks; token_chunk_idx += kNumSMs * kNumEpilogueWarps) {
@@ -1450,17 +1492,37 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             const uint32_t chunk_idx = token_chunk_idx % kNumChunks;
 
             // Read top-k slot indices: each lane reads one slot, then broadcast via exchange
-            const int stored_topk_slot_idx = lane_idx < kNumTopk ?
+            int stored_topk_slot_idx = lane_idx < kNumTopk ?
                 static_cast<int>(buffer.input_topk_idx_buffer.get_base_ptr<int64_t>()[token_idx * kNumTopk + lane_idx]) :
                 (kNumSharedExperts > 0 and lane_idx == kNumTopk ? static_cast<int>(kNumTopk) : -1);
+            if (lane_idx < kNumTopk and stored_topk_slot_idx >= 0 and
+                not peers->active<kNumRanks>(stored_topk_slot_idx / kNumExpertsPerRank)) {
+                // A stale route invalidates the batch. Never wait on an inactive peer.
+                if (peers->ft_entry_timeout_cycles != 0)
+                    ptx::st_rel_sys(&workspace.signals->ft_entry_fault,
+                                    uint64_t(1) << (stored_topk_slot_idx / kNumExpertsPerRank));
+                stored_topk_slot_idx = -1;
+            }
             const uint32_t total_mask = __ballot_sync(0xffffffff, stored_topk_slot_idx >= 0);
 
             // Wait for the ranks of the selected experts to finish their L2 writes
-            const bool is_routed = lane_idx < kNumTopk and stored_topk_slot_idx >= 0;
-            const auto peer_ready_ptr = workspace.get_combine_ready_grid_idx_ptr(
-                is_routed ? static_cast<uint32_t>(stored_topk_slot_idx) / kNumExpertsPerRank : 0);
-            comm::wait_until([&]() { return __all_sync(0xffffffff, not is_routed or ptx::ld_acq_sys(peer_ready_ptr) == grid_idx); },
-                             [&]() { printf("DeepGEMM combine peers timeout: rank=%u, token=%u\n", sym_buffer.rank_idx, token_idx); });
+            {
+                const bool is_routed = lane_idx < kNumTopk and stored_topk_slot_idx >= 0;
+                const auto peer_ready_ptr = workspace.get_combine_ready_grid_idx_ptr(
+                    is_routed ? static_cast<uint32_t>(stored_topk_slot_idx) / kNumExpertsPerRank : 0);
+                const auto ready = [&]() {
+                    return __all_sync(0xffffffff, not is_routed or ptx::ld_acq_sys(peer_ready_ptr) == grid_idx);
+                };
+                if (protected_combine) {
+                    while (not ready()) {
+                        if (__any_sync(0xffffffff, ptx::ld_acq_gpu(&peers->ft_entry_fault) != 0))
+                            return;
+                    }
+                } else {
+                    comm::wait_until(ready,
+                                 [&]() { printf("DeepGEMM combine peers timeout: rank=%u, token=%u\n", sym_buffer.rank_idx, token_idx); });
+                }
+            }
 
             const uint32_t chunk_byte_offset = chunk_idx * kNumChunkBytes;
 
@@ -1529,6 +1591,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                casted.x, casted.y, casted.z, casted.w);
             }
             __syncwarp();
+
+            if (protected_combine and not comm::wait_clean_decision(peers))
+                return;
 
             // TMA store the token chunk
             if (cute::elect_one_sync()) {

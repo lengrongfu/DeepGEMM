@@ -32,6 +32,7 @@ static void sm100_fp8_fp4_mega_moe(
     const int& num_shared_experts,
     const int& num_tokens, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
+    const bool enable_ft,
     const float& activation_clamp,
     const bool& clamp_after_silu,
     const float& activation_alpha,
@@ -151,6 +152,7 @@ static void sm100_fp8_fp4_mega_moe(
 
     // Compile
     const auto kernel = jit->compile("sm100_fp8_fp4_mega_moe", std::format(R"(
+{}
 #include <deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh>
 
 using namespace deep_gemm;
@@ -178,7 +180,7 @@ static void __instantiate_kernel() {{
         {}
     >);
 }};
-)", num_max_tokens_per_rank,
+)", enable_ft ? "#define DG_MEGA_MOE_FT" : "", num_max_tokens_per_rank,
         hidden, intermediate_hidden,
         num_experts, num_shared_experts,
         num_topk,
